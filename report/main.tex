@@ -1,0 +1,640 @@
+\documentclass{article}
+\usepackage[preprint]{neurips_2023}
+\setcitestyle{numbers,square}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{amsfonts}
+\usepackage{amsmath}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{subcaption}
+\usepackage{caption}
+\usepackage{placeins}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{float}
+
+\title{Synthetic Geometry Experiments with SAEs}
+\author{Dawn Chen}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This project takes inspiration from \cite{hindupur2025projecting}. It is an
+exploratory investigation into how Sparse Autoencoders (SAEs) operate. As the first part of my experiment I apply a linear probe, a ReLU SAE, and a TopK SAE to a downstream classification task in a toy model setting. Then I perform a semi synthetic formal language experiment
+in which we train a 2-layer GPT-style transformer on a synthetic PCFG language, extract
+residual-stream activations, and train ReLU and TopK SAEs on those activations to assess
+whether they recover meaningful latents.
+
+The results suggest that SAE are important in representation compression and feature selectivity rather than classification gain.
+\end{abstract}
+
+% ===========================================================================
+\section{Introduction}
+% ===========================================================================
+A central question in mechanistic interpretability (MI) is how information is encoded
+within neural-network activations. The linear representation hypothesis (LRH)
+posits that neural representations consist of underlying features that can be accessed
+and combined through linear operations. 
+By learning a sparse decomposition of activations, SAEs aim to recover these true linear features. In my experiment I want to explore the validity of LRH and explore the use cases of SAEs. In this experiment-driven report we compare linear probes on raw activations to probes
+applied to SAE-derived representations. We also analyse the learned latent spaces to
+assess whether the recovered features are interpretable and consistent with theoretical
+predictions. I then use a small transformer to probe this question directly and test
+whether PCFG features are linearly represented in its residual stream. 
+
+My hypothesis is that the sparsity imposed by SAEs will enable feature-level
+attribution and mechanistic understanding, rather than merely re-describing the geometry
+of the data. All code is available at:
+\href{https://github.com/dawn-rgb611/APMTH_Final_Project}{github.com/dawn-rgb611/APMTH\_Final\_Project}.
+
+% ===========================================================================
+\section{Theory}
+% ===========================================================================
+
+\subsection{SAE Architecture}
+
+Each SAE uses an encoder--decoder pair of the form
+\begin{equation}
+    h = f(W_{\mathrm{enc}}\,x + b), \qquad \hat{x} = W_{\mathrm{dec}}\,h,
+\end{equation}
+where $f$ is either ReLU or TopK sparsification. ReLU SAEs apply an $\ell_1$ sparsity
+penalty, giving the training objective
+\begin{equation}
+    \mathcal{L}(x) = \|x - \hat{x}\|_2^2 + \lambda \|h\|_1.
+\end{equation}
+TopK SAEs retain only the $K$ largest non-negative activations per input, so the
+objective simplifies to
+\begin{equation}
+    \mathcal{L}(x) = \|x - \hat{x}\|_2^2,
+\end{equation}
+where $\hat{x}$ is reconstructed from only the top-$K$ latent activations.
+
+\subsection{Receptive-Field Geometry of the Two SAE Variants}
+
+We follow \cite{hindupur2025projecting} in analysing the geometric constraints each
+architecture imposes on its latent receptive fields.
+
+\paragraph{ReLU SAE.}
+With ReLU activations, $f_i = \max(0,\, z_i)$. Writing the pre-activation as
+\begin{equation}
+    z_i = w_i^\top x = \|w_i\|\,\|x\|\cos\theta_i,
+\end{equation}
+where $\theta_i$ is the angle between $w_i$ and $x$, each latent activates if and only
+if
+\begin{equation}
+    f_i > 0 \;\Longleftrightarrow\; w_i^\top x > 0 \;\Longleftrightarrow\; \cos\theta_i > 0.
+\end{equation}
+The receptive field of latent $i$ is therefore the open half-space
+$\{x : \cos\theta_i > 0\}$, partitioning the input space into two regions separated by
+the hyperplane orthogonal to $w_i$.
+
+\paragraph{TopK SAE.}
+A TopK SAE keeps the $K$ largest activations:
+\begin{equation}
+f_i =
+\begin{cases}
+z_i & \text{if } z_i \text{ is among the top-}K \text{ values,} \\
+0   & \text{otherwise.}
+\end{cases}
+\end{equation}
+Without normalisation, selection can be won either by large $\|w_i\|$ or by good
+alignment (large $\cos\theta_i$). When decoder columns are normalised so that
+$\|w_i\|=1$ for all $i$, we obtain $z_i = \|x\|\cos\theta_i$, and since $\|x\|$ is
+shared across all latents, relative rankings reduce to comparing $\cos\theta_i$. Under
+normalisation, TopK selection therefore chooses the $K$ feature directions most closely
+aligned with $x$. Points that share the same $K$ most-aligned directions activate
+identical subsets of latent units, yielding an \emph{angular partition} of the input
+space.
+
+% ===========================================================================
+\section{Datasets}
+% ===========================================================================
+
+We use synthetic datasets as controlled analogues of neural-network activation spaces.
+The goal is to investigate how information is structured in representations and under
+what conditions SAEs can recover meaningful underlying features.
+
+Let $x \in \mathbb{R}^N$ denote the activation vector of a network layer for a given
+input; each coordinate corresponds to the firing of a single neuron. A dataset is
+therefore a collection of such activation vectors across many inputs. The geometric
+structure of this point cloud reflects how representations are organised across neurons.
+
+% ===========================================================================
+\section{Training and Evaluation}
+% ===========================================================================
+
+For ReLU SAEs we perform an $\ell_1$ penalty ($\lambda$) sweep and for the TopK SAEs we perform a $K$ sweep. We also
+inspect the learned latent spaces to assess whether the recovered features are
+consistent with theoretical predictions.
+
+% ===========================================================================
+\section{Results}
+% ===========================================================================
+
+\FloatBarrier
+% ---------------------------------------------------------------------------
+\subsection{8D Sparse Gaussian Clusters}
+% ---------------------------------------------------------------------------
+
+We run experiments on sparse Gaussian clusters in 8D with ten classes. For this dataset, neither the $\ell_1$ penalty sweep (ReLU) nor the TopK $K$-sweep
+produced interpretable trends in probe accuracy or reconstruction quality. This is because the number of active latents is already very low for both SAEs.
+Further disentanglement is also difficult because the cluster geometry involves
+overlapping active dimensions across classes, so varying the sparsity level provides little additional leverage for isolating individual class-specific directions.
+\begin{figure}[H]
+\centering
+\begin{minipage}[t]{0.38\linewidth}
+\begin{flushleft}
+    The dataset consists of ten classes formed by sparse Gaussian clusters in 8D.
+    Each class is defined by activity in a distinct pair of dimensions, with all other
+    dimensions near zero, as summarised in Table~\ref{tab:active_dims}.
+\end{flushleft}
+    \vspace{0.5em}
+    \centering
+    {\small
+\begin{tabular}{cc}
+    \toprule
+    \textbf{Class} & \textbf{Active Dims} \\
+    \midrule
+    class\_0 & (3, 5) \\
+    class\_1 & (2, 3) \\
+    class\_2 & (1, 5) \\
+    class\_3 & (0, 1) \\
+    class\_4 & (3, 4) \\
+    class\_5 & (2, 7) \\
+    class\_6 & (1, 7) \\
+    class\_7 & (1, 2) \\
+    class\_8 & (0, 3) \\
+    class\_9 & (5, 7) \\
+    \bottomrule
+\end{tabular}
+}
+    \captionof{table}{Active input dimensions per class.}
+    \label{tab:active_dims}
+\end{minipage}
+\hfill
+\begin{minipage}[t]{0.57\linewidth}
+    \centering
+    {\small
+    \begin{tabular}{lrrr}
+        \toprule
+        Model & Final loss & Reconstruction & Mean $|h|$ \\
+        \midrule
+        ReLU SAE & 0.571 & 0.165 & 0.041 \\
+        TopK SAE & 0.096 & 0.165 & 0.056 \\
+        \bottomrule
+    \end{tabular}}
+    \captionof{table}{SAE training results on the 8D sparse Gaussian dataset.}
+    \label{tab:8d}
+    \vspace{1em}
+    \includegraphics[width=0.65\linewidth]{figure_001.png}
+    \captionof{figure}{Training data projected onto two principal components.}
+    \label{fig:8d_pca}
+\end{minipage}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \begin{subfigure}{0.48\linewidth}
+        \centering
+        \includegraphics[width=\linewidth]{figure_005.png}
+        \caption{Training loss curves.}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}{0.48\linewidth}
+        \centering
+        \includegraphics[width=\linewidth]{figure_007.png}
+        \caption{Learned decision boundaries.}
+    \end{subfigure}
+
+    \vspace{0.75em}
+
+    \begin{subfigure}{0.45\linewidth}
+        \centering
+        \includegraphics[width=\linewidth]{relu_latent_magnitude_histograms.png}
+        \caption{ReLU latent magnitude histograms.}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}{0.48\linewidth}
+        \centering
+        \includegraphics[width=\linewidth]{topk_latent_magnitude_histograms.png}
+        \caption{TopK latent magnitude histograms.}
+    \end{subfigure}
+    \caption{Training dynamics, learned decision boundaries, and latent magnitude
+             distributions for the 8D sparse Gaussian dataset.}
+    \label{fig:8d_training}
+\end{figure}
+
+Figures~\ref{fig:8d_training}(a) and~(b) compare the three probes (raw, ReLU, and
+TopK). All models train successfully, but the SAE variants converge to more structured
+solutions rather than simply minimising reconstruction error.
+
+Notably, the raw linear probe achieves higher classification accuracy than either SAE
+variant. This is expected since each class occupies a distinct pair of the eight input
+dimensions with near-zero activations elsewhere, the raw coordinates are already
+approximately linearly separable. 
+\begin{figure}[H]
+    \centering
+    \begin{subfigure}{0.48\linewidth}
+        \centering
+        \includegraphics[width=\linewidth]{figure_014.png}
+        \caption{ReLU SAE: class-conditioned latent activation matrix.}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}{0.48\linewidth}
+        \centering
+        \includegraphics[width=\linewidth]{figure_020.png}
+        \caption{TopK SAE: class-conditioned latent activation matrix.}
+    \end{subfigure}
+    \caption{Mean latent magnitude and fraction of active latents, broken down by class.}
+    \label{fig:latent_activation_matrices}
+\end{figure}
+
+The SAE transformation therefore neither hurts nor meaningfully improves classification
+accuracy but it still has value. As shown in
+Figures~\ref{fig:8d_training}(c)--(d) and Figure~\ref{fig:latent_activation_matrices},
+both variants learn structured, sparse representations. For the ReLU SAE, only
+$\sim$9~latents are meaningfully active while the rest are effectively zeroed out, indicating learned sparsity. The approximately Gaussian distributions of these active latents suggest that individual features are capturing distinct data clusters. Sparsity is even more pronounced in the TopK SAE, where only 8 latents are active and their magnitudes are more tightly concentrated, reflecting stronger feature competition and selectivity.
+
+Although the stochastic data-generation process prevents a clean one-to-one
+correspondence between Gaussian clusters and individual latent units, the observed
+sparsity and class-aligned activation patterns suggest that such a mapping is achievable
+in principle given more controlled data.
+
+I next examined the receptive fields of the two SAE variants in Figure~\ref{fig:rf_comparison}.
+\begin{figure}[H]
+    \centering
+    \begin{subfigure}{0.48\linewidth}
+        \centering
+        \includegraphics[width=\linewidth]{reLU receptive field_8D.png}
+        \caption{ReLU SAE receptive fields.}
+        \label{fig:relu_rf}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}{0.48\linewidth}
+        \centering
+        \includegraphics[width=\linewidth]{topK 8D receiptive field.png}
+        \caption{TopK SAE receptive fields.}
+        \label{fig:topk_rf}
+    \end{subfigure}
+    \caption{Receptive-field comparison for the 8D sparse Gaussian dataset. ReLU latents
+             partition the space into half-spaces; TopK latents produce an angular
+             partition consistent with the theoretical analysis in Section~2.2.}
+    \label{fig:rf_comparison}
+\end{figure}
+
+% ---------------------------------------------------------------------------
+\subsection{PCFG Transformer Experiment}
+% ---------------------------------------------------------------------------
+
+\subsubsection{Experimental Setup}
+
+We train a 2-layer GPT-style transformer (128-dimensional residual stream, 2 attention
+heads, no MLP) on sentences sampled from a Probabilistic Context-Free Grammar (PCFG)
+that assigns words to six part-of-speech (PoS) categories. Each category contains 10
+tokens, occupying contiguous token-ID ranges: Noun (0--9), Verb (10--19), Adjective
+(20--29), Pronoun (30--39), Adverb (40--49), and Conjunction (50--59). After training
+the GPT, we extract the layer-0 residual stream activations for all content tokens
+(IDs 0--59) and train ReLU and TopK SAEs on those activations. Both SAE variants use
+an expansion factor of $2\times$ (256~latents from a 128-dimensional input). The ReLU
+SAE is trained first with $\gamma=1.0$ (steps 1--52\,800) then with $\gamma=0.1$
+(steps 52\,800--99\,436); the TopK SAE is trained with $K=8$ then $K=16$.
+
+\subsubsection{Activation Geometry}
+
+Figure~\ref{fig:pcfg_pca3d} shows the layer-0 residual activations projected onto
+their first three principal components alongside the top-100 SAE
+encoder directions for each variant. The six PoS form well-separated clusters,
+accounting for 76\% of the variance (PC1: 38\%, PC2: 28\%, PC3: 11\%). This strongly
+suggests that the transformer has learned linearly separable PoS representations in its
+residual stream which is consistent with the linear representation hypothesis. Based off the graph, TopK appears to have more accurately discovered the direction of the different PoS clusters, indicating that
+both variants have learned directions in activation space that are aligned with the underlying syntactic concepts. This effect is less apparent in the RELU PCA graph. 
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\linewidth]{fl_pca3d_saes.png}
+    \caption{3D PCA of layer-0 residual activations coloured by part-of-speech (coloured
+             point clouds) and top-100 SAE encoder weight directions (black arrows), for
+             the ReLU SAE (left) and TopK SAE (right). Each PoS forms a compact,
+             well-separated cluster. The arrows show the encoder directions with the
+             largest projected magnitude.}
+    \label{fig:pcfg_pca3d}
+\end{figure}
+
+\subsubsection{Correlation Maps}
+
+Figure~\ref{fig:pcfg_corrmaps_data} shows the data correlation maps for both SAE
+variants at two operating points each. The block-diagonal structure is clearly visible in all four cases, with white dividing lines separating the six PoS groups. The
+blocks for Noun/Pronoun and Verb are the most compact, while Adverb and Conjunction
+show some overlap---reflecting the inherent syntactic ambiguity of these categories in
+PCFG sentences. The structure sharpens as sparsity increases (lower $\gamma$ for ReLU,
+lower $K$ for TopK), confirming that sparser representations enforce more selective
+PoS alignment.
+
+\begin{figure}[H]
+    \centering
+    \begin{subfigure}{0.2\linewidth}
+        \includegraphics[width=\linewidth]{corrmaps/ReLU/gamma_1.0_data.png}
+        \caption{ReLU, $\gamma=1.0$\\($L_0 \approx 34$)}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}{0.2\linewidth}
+        \includegraphics[width=\linewidth]{corrmaps/ReLU/gamma_0.1_data.png}
+        \caption{ReLU, $\gamma=0.1$\\($L_0 \approx 55$)}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}{0.2\linewidth}
+        \includegraphics[width=\linewidth]{corrmaps/TopK/K_8_data.png}
+        \caption{TopK, $K=8$\\($L_0 = 8$)}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}{0.2\linewidth}
+        \includegraphics[width=\linewidth]{corrmaps/TopK/K_16_data.png}
+        \caption{TopK, $K=16$\\($L_0 = 16$)}
+    \end{subfigure}
+    \caption{Data correlation maps (cosine similarity between pairs of activation
+             vectors in latent space, sorted by PoS). White grid lines separate the
+             six PoS categories. Block-diagonal structure indicates that tokens of
+             the same PoS activate similar sets of latents. The structure is
+             present across all operating points, confirming PoS recovery.}
+    \label{fig:pcfg_corrmaps_data}
+\end{figure}
+
+Figure~\ref{fig:pcfg_corrmaps_latents} shows the corresponding \emph{latent}
+correlation maps, in which latents are reordered by a spectral clustering into 20
+groups. The block structure here reflects how latents are co-activated: latents that
+frequently fire together appear in the same block. Both variants exhibit clear
+groupings, with the ReLU SAE showing more diffuse blocks (consistent with its softer
+sparsity mechanism) and the TopK SAE showing sharper, more isolated blocks.
+
+\begin{figure}[H]
+    \centering
+    \begin{subfigure}{0.4\linewidth}
+        \includegraphics[width=\linewidth]{corrmaps/ReLU/gamma_0.1_latents.png}
+        \caption{ReLU SAE ($\gamma=0.1$, $L_0\approx55$): latent correlation map.}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}{0.46\linewidth}
+        \includegraphics[width=\linewidth]{corrmaps/TopK/K_8_latents.png}
+        \caption{TopK SAE ($K=8$, $L_0=8$): latent correlation map.}
+    \end{subfigure}
+    \caption{Latent correlation maps (cosine similarity between pairs of latent
+             units, reordered by spectral clustering). Bright blocks indicate groups
+             of co-activated latents. The TopK SAE (right) shows more discrete,
+             well-separated groups, consistent with its harder winner-take-all
+             sparsity.}
+    \label{fig:pcfg_corrmaps_latents}
+\end{figure}
+
+\subsubsection{Quantitative Metrics}
+
+Table~\ref{tab:pcfg_metrics} summarises the key metrics across operating points.
+Monosemanticity is defined as the mean top-F$_1$ score per latent: a latent with
+monosemanticity close to 1.0 fires almost exclusively for tokens of a single PoS.
+The stable rank of the data correlation matrix measures how many effective dimensions
+the latent code uses.
+
+\begin{table}[H]
+    \centering
+    \small
+    \begin{tabular}{llrrrr}
+        \toprule
+        \textbf{Model} & \textbf{Setting} & \boldmath$L_0$ & \textbf{NMSE} &
+        \textbf{Monosemanticity} & \textbf{Stable Rank} \\
+        \midrule
+        ReLU SAE & $\gamma=1.0$ (best)  & 33.8 & 0.119 & 0.850 & 5.62 \\
+        ReLU SAE & $\gamma=0.1$ (final) & 55.4 & 0.038 & 0.638 & 5.19 \\
+        TopK SAE & $K=8$               &  8.0 & 0.061 & \textbf{0.871} & 3.18 \\
+        TopK SAE & $K=16$              & 16.0 & \textbf{0.037} & 0.861 & 2.93 \\
+        \bottomrule
+    \end{tabular}
+    \caption{PCFG experiment metrics. NMSE = normalised MSE (lower is better).
+             Monosemanticity = mean top-F$_1$ per latent (higher is better).
+             Stable rank measures effective dimensionality of the latent correlation
+             matrix. Bold indicates the best value per column.}
+    \label{tab:pcfg_metrics}
+\end{table}
+
+Both SAE types recover PoS structure. TopK SAEs achieve the highest monosemanticity
+(0.871 at $K=8$) at the cost of a high fraction of dead latents (75.8\% at $K=8$,
+48.0\% at $K=16$). ReLU SAEs achieve better reconstruction fidelity at lower $\gamma$
+(NMSE $= 0.038$) but with lower monosemanticity (0.638), and have zero dead latents
+across all operating points---consistent with the softer, gradient-based sparsity
+mechanism.
+
+The stable rank of the TopK latent code (2.93--3.18) is noticeably lower than that
+of the ReLU code (5.19--5.62), reflecting the harder competition mechanism in TopK:
+fewer latents are simultaneously active, resulting in a more compressed representation
+that uses a smaller effective subspace.
+
+\subsubsection{Sparsity--Fidelity and Monosemanticity Curves}
+
+Figure~\ref{fig:pcfg_fidelity} plots NMSE and stable rank as functions of $L_0$.
+The ReLU curve sweeps over a wide range of $L_0$ values as training progresses through
+two $\gamma$ phases, while the TopK curve provides only two operating points. Both
+variants show the expected trade-off: lower $L_0$ (sparser) leads to higher NMSE but
+lower stable rank (more compressed representations).
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\linewidth]{fl_fidelity.png}
+    \caption{Reconstruction quality (NMSE, left) and stable rank of data and latent
+             correlation matrices (centre, right) as functions of $L_0$ sparsity.
+             ReLU SAE (green) sweeps a wide $L_0$ range via two $\gamma$ phases;
+             TopK SAE (yellow) provides two fixed operating points at $K=8$ and $K=16$.
+             Both variants exhibit the sparsity--fidelity trade-off: sparser codes have
+             higher NMSE and lower stable rank.}
+    \label{fig:pcfg_fidelity}
+\end{figure}
+
+Figure~\ref{fig:pcfg_mono} shows monosemanticity and the fraction of dead latents as
+functions of $L_0$. For the ReLU SAE, monosemanticity decreases as $L_0$ increases
+(lower $\gamma$ allows more latents to fire simultaneously, reducing per-latent
+selectivity). For the TopK SAE, monosemanticity is high and approximately stable
+across both $K$ values, but a large fraction of latents are dead---particularly at
+$K=8$, where 75.8\% of the 256 latents never activate on the evaluation set.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.65\linewidth]{fl_f1_dead_latents.png}
+    \caption{Monosemanticity (average top-F$_1$ per latent, left) and fraction of
+             dead latents (right) as functions of $L_0$. The ReLU SAE shows a clear
+             monosemanticity--sparsity trade-off; the TopK SAE achieves high
+             monosemanticity at the cost of many dead latents. No ReLU latents are
+             ever dead, consistent with the gradient-based $\ell_1$ mechanism
+             keeping all directions in use.}
+    \label{fig:pcfg_mono}
+\end{figure}
+
+\subsubsection{Per-Part-of-Speech Analysis}
+
+Figure~\ref{fig:pcfg_per_pos_f1} breaks down the F$_1$ score by PoS. Noun/Pronoun
+and Verb are the most reliably recovered categories for both SAE variants; Conjunction
+and Adverb are harder, reflecting their less distinctive syntactic contexts in PCFG
+sentences. TopK achieves near-perfect F$_1$ for Noun, Verb, and Adverb even at
+$L_0=8$, while ReLU requires higher $L_0$ to approach similar scores. This confirms
+that TopK's angular partitioning is well suited to the cluster geometry of PCFG
+activations, in which each PoS occupies a compact, directionally distinct region of
+the residual stream.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\linewidth]{fl_per_pos_f1.png}
+    \caption{Per-PoS top-20 F$_1$ score as a function of $L_0$ for each of the five
+             evaluation PoS categories (Pronoun is merged into Noun in this metric,
+             following the latent characterisation in \cite{hindupur2025projecting}).
+             TopK SAE (yellow) achieves high F$_1$ at low $L_0$; ReLU SAE (green)
+             trades monosemanticity for fidelity as $\gamma$ decreases. Noun and Verb
+             are the most reliably recovered categories; Adjective and Conjunction
+             show greater variance.}
+    \label{fig:pcfg_per_pos_f1}
+\end{figure}
+
+Figure~\ref{fig:pcfg_per_pos_nmse} shows per-PoS normalised MSE across $L_0$.
+Reconstruction quality is consistent across all six PoS categories, with the two SAE
+types showing the same overall sparsity--fidelity trade-off within each category.
+The inset cumulative variance plots show the effective dimensionality of each PoS
+cluster in activation space: Noun/Pronoun and Verb require the most dimensions (higher
+stable rank), while Adjective and Conjunction are more compact.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\linewidth]{fl_per_pos_fidelity.png}
+    \caption{Per-PoS normalised MSE as a function of $L_0$, for all six PoS
+             categories. Insets show the cumulative variance explained by singular
+             values of the per-PoS activation matrix, indicating the effective
+             dimensionality of each PoS cluster. Reconstruction quality is broadly
+             consistent across PoS, confirming that neither SAE variant is
+             systematically biased toward or against any syntactic category.}
+    \label{fig:pcfg_per_pos_nmse}
+\end{figure}
+
+% ===========================================================================
+\section{Discussion}
+% ===========================================================================
+
+\subsection{When SAEs Provide Geometric Benefit}
+
+In the 8D sparse Gaussian setting, the raw linear probe already performs well because
+each class occupies a distinct pair of axis-aligned dimensions, making the input
+approximately sufficient for linear classification without any transformation. The
+primary benefit of the SAE here is compression since both variants reduce the
+8-dimensional input to 8--9 meaningfully active latents, and the class-conditioned
+activation matrices in Figure~\ref{fig:latent_activation_matrices} confirm that these
+latents exhibit approximate class selectivity. The SAE therefore does useful work even
+when probe accuracy does not improve.
+
+In the PCFG experiment, the layer-0 residual stream organises PoS into
+well-separated linear clusters (76\% of variance in 3 PCs). The SAE maps 128-dimensional activations into a sparse
+code in which each active latent corresponds to a specific syntactic concept, making
+the PoS structure explicitly rather than implicitly accessible. This is
+consistent with the view that SAEs serve as interpretability tools rather than
+classification aids in settings where the linear representation hypothesis already
+holds.
+
+\subsection{ReLU versus TopK: The Role of the Sparsity Mechanism}
+
+Empirical work \cite{gao2024scaling} show that TopK SAEs generally achieve better probe scores than ReLU SAEs on language
+model representations, and that ReLU SAEs are outperformed by
+TopK and related architectures on feature disentanglement benchmarks
+\cite{karvonen2025saebench}.
+
+In the PCFG experiment, TopK achieves higher monosemanticity at the same or lower
+$L_0$, but with many dead latents. The angular partitioning of TopK is
+well matched to the directional cluster structure of PoS activations: since each PoS
+occupies a compact cone in the residual stream, the $K$-nearest-direction selection
+cleanly assigns tokens to PoS-specific latents. ReLU's half-space receptive fields
+are less discriminative in this regime, requiring higher $L_0$ to achieve comparable
+F$_1$ scores.
+
+SAE architectures are therefore not interchangeable: each imposes distinct structural
+assumptions that can surface certain concepts while obscuring others. In our controlled
+setting, where the true concept geometry is known, TopK's angular partitioning is
+well-matched to the cluster structure of the data. In settings where concepts vary
+continuously in magnitude rather than discretely in direction, the advantage of TopK
+over ReLU may not hold.
+
+\subsection{Limitations and Future Work}
+The absence of interpretable trends in the 8D sparsity sweeps reflects a structural
+limitation: when probe accuracy is near ceiling on the raw input, downstream
+classification provides no signal to distinguish good from bad representations. This
+highlights the need for evaluation metrics that are independent of classification
+performance and that directly measure how well learned features correspond to known
+generative factors---a natural next step for future work.
+
+A further limitation is that the recovered latent basis is not unique. Recent work has
+shown that SAEs trained on the same data with different random seeds learn meaningfully
+different features, suggesting the decomposition should be viewed as a useful basis
+rather than a ground-truth feature set \cite{engels2025saesdifferent}. Our results are
+consistent with this observation; a quantitative comparison across seeds would be a
+valuable extension.
+
+Finally, in real neural-network activations, feature directions may be entangled,
+correlated, or distributed across many neurons simultaneously, as documented in
+large-scale SAE studies on transformer activations \cite{templeton2024scaling}.
+Applying these methods to related concepts encoded in real model activations remains an
+important direction for future investigation.
+
+% ===========================================================================
+
+\begin{thebibliography}{99}
+
+\bibitem{cunningham2023sparse}
+Cunningham, H., Ewart, A., Riggs, L., Huben, R., and Sharkey, L.
+\newblock Sparse autoencoders find highly interpretable features in language models.
+\newblock \textit{arXiv preprint arXiv:2309.08600}, 2023.
+
+\bibitem{elhage2022superposition}
+Elhage, N., Hume, T., Olsson, C., Schiefer, N., Henighan, T., Kravec, S.,
+Hatfield-Dodds, Z., Lasenby, R., Drain, D., Chen, C., Grosse, R., McCandlish, S.,
+Kaplan, J., Amodei, D., Wattenberg, M., and Olah, C.
+\newblock Toy models of superposition.
+\newblock \textit{Transformer Circuits Thread}, 2022.
+\newblock \url{https://transformer-circuits.pub/2022/toy_model/index.html}
+
+\bibitem{engels2025saesdifferent}
+Engels, J., Liao, I., Michaud, E.~J., Gurnee, W., and Tegmark, M.
+\newblock Sparse autoencoders trained on the same data learn different features.
+\newblock \textit{arXiv preprint arXiv:2501.16615}, 2025.
+
+\bibitem{gao2024scaling}
+Gao, L., la Tour, T.~D., Tillman, H., Goh, G., Troll, R., Radford, A.,
+Sutskever, I., Leike, J., and Wu, J.
+\newblock Scaling and evaluating sparse autoencoders.
+\newblock \textit{arXiv preprint arXiv:2406.04093}, 2024.
+
+\bibitem{hindupur2025projecting}
+Hindupur, S.~S.~R., Lubana, E.~S., Fel, T., and Ba, D.
+\newblock Projecting assumptions: The duality between sparse autoencoders and concept
+geometry.
+\newblock \textit{arXiv preprint arXiv:2503.01822}, 2025.
+
+\bibitem{karvonen2025saebench}
+Karvonen, A., Rager, C., Tigges, C., Makelov, A., Duersch, J., McDougall, C.,
+Marks, S., Templeton, A., and Nanda, N.
+\newblock {SAEBench}: A comprehensive benchmark for sparse autoencoders in language
+model interpretability.
+\newblock \textit{arXiv preprint arXiv:2503.09532}, 2025.
+
+\bibitem{rajamanoharan2024jumprelu}
+Rajamanoharan, S., Conmy, A., Smith, L., Lieberum, T., Varma, V.,
+Kram\'{a}r, J., Shah, R., and Nanda, N.
+\newblock Jumping ahead: Improving reconstruction fidelity with {JumpReLU} sparse
+autoencoders.
+\newblock \textit{arXiv preprint arXiv:2407.14435}, 2024.
+
+\bibitem{templeton2024scaling}
+Templeton, A., Conerly, T., Marcus, J., Lindsey, J., Bricken, T., Chen, B.,
+Pearce, A., Citro, C., Abrahams, J., Singer, A., and Olah, C.
+\newblock Scaling monosemanticity: Extracting interpretable features from {Claude~3}
+{Sonnet}.
+\newblock \textit{Transformer Circuits Thread}, 2024.
+\newblock \url{https://transformer-circuits.pub/2024/scaling-monosemanticity/index.html}
+
+\end{thebibliography}
+
+\end{document}

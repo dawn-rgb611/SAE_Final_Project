@@ -2,21 +2,22 @@ deploy: True
 tag: scratch
 seed: 42
 
-device : "cuda:0"
-bf16: True
+device : "cpu"   # change to "cuda:0" if GPU available
+bf16: False       # set True only with CUDA
 epochs: 1
 
-pt_model_dir: './results/scratch/5fr59ylf'
+# ── Point at the GPT checkpoint produced by train_gpt.py ──────────
+pt_model_dir: './checkpoints/gpt'
 
 data:
   batch_size: 128
-  num_workers: 2
+  num_workers: 0   # 0 = safe on all platforms; increase if you have multiple CPUs
 
 sae:
-  sae_type: 'jumprelu' # ['relu', 'jumprelu', 'topk', 'sparsemax_dist']
+  sae_type: 'relu' # ['relu', 'topk']
   exp_factor: 2
-  kval_topk: 2
-  gamma_reg: 0.001 # ['default' <-- stick with this in general]
+  kval_topk: 4     # only used when sae_type='topk'
+  gamma_reg: 0.1   # L1 coefficient for ReLU SAE (try: 0.01, 0.1, 1.0, 4.0, 10.0)
   encoder_reg: True
 
 optimizer:

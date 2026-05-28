@@ -1,219 +1,282 @@
-import hydra 
+"""
+train_saes.py
+=============
+Train a ReLU or TopK SAE on the layer-0 residual activations of the GPT
+produced by train_gpt.py.
+
+Requires:
+    checkpoints/gpt/latest_ckpt.pt   (produced by train_gpt.py)
+    checkpoints/gpt/grammar/PCFG.pkl
+
+Config file: config/sae_train/conf.yaml
+    sae_type : 'relu'  -> set gamma_reg  (try 0.01, 0.1, 1.0, 4.0, 10.0)
+    sae_type : 'topk'  -> set kval_topk  (try 2, 4, 8, 16, 32)
+
+Usage:
+    python train_saes.py              # uses config/sae_train/conf.yaml
+    python train_saes.py sae.sae_type=topk sae.kval_topk=16
+    python train_saes.py sae.gamma_reg=1.0
+"""
+
 import torch
 import torch.nn.functional as F
 import os
+import sys
+import math
 import pickle as pkl
+import argparse
+from pathlib import Path
+from omegaconf import OmegaConf
 
-from model import GPT
+# Ensure repo root is on sys.path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from custom_gpt_model import GPT, GPTConfig
 from dgp import get_dataloader
-from sae import SAE, step_fn
-
-from utils import init_wandb, set_seed, save_config, open_log, cleanup
-from utils import update_cosine_warmup_lr
-from utils import save_sae, move_to_device, log_sae_train
+from sae import SAE
 
 
-@hydra.main(config_path="./config/sae_train", config_name="conf.yaml", version_base="1.3")
-def main(sae_cfg):
-    init_wandb(sae_cfg, project_name="pcfg_saes_training")
-    set_seed(sae_cfg.seed)
-    save_config(sae_cfg)
-    fp = open_log(sae_cfg)
+def _load_cfg(config_path="./config/sae_train/conf.yaml", overrides=None):
+    """Load OmegaConf config from YAML, then apply any key=value overrides."""
+    cfg = OmegaConf.load(config_path)
+    if overrides:
+        for kv in overrides:
+            key, _, val = kv.partition("=")
+            OmegaConf.update(cfg, key, OmegaConf.create(val)
+                             if val.startswith("{") else _coerce(val),
+                             merge=True)
+    return cfg
+
+
+def _coerce(v):
+    """Best-effort string → Python scalar."""
+    if v.lower() == "true":  return True
+    if v.lower() == "false": return False
+    try: return int(v)
+    except ValueError: pass
+    try: return float(v)
+    except ValueError: pass
+    return v
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Train ReLU or TopK SAE", add_help=True)
+    parser.add_argument("--config", default="./config/sae_train/conf.yaml",
+                        help="Path to conf.yaml")
+    parser.add_argument("overrides", nargs="*",
+                        help="key=value overrides, e.g. sae.sae_type=topk")
+    args = parser.parse_args()
+
+    sae_cfg = _load_cfg(args.config, args.overrides)
+
+    # ---- minimal logging setup (no wandb / hydra required) ----
+    import random, numpy as np
+    seed = int(sae_cfg.seed)
+    torch.manual_seed(seed); random.seed(seed); np.random.seed(seed)
+
+    os.makedirs("trained_saes", exist_ok=True)
+    tag = sae_cfg.get("tag", "run")
+    log_path = f"trained_saes/train_{tag}.log"
+    fp = open(log_path, "w")
+    print(f"Logging to {log_path}")
+
+    # Device
     device = sae_cfg.device if torch.cuda.is_available() else 'cpu'
 
-    # Define model
+    # ------------------------------------------------------------------ #
+    #  Load base GPT model                                                #
+    # ------------------------------------------------------------------ #
     base_model_dir = sae_cfg.pt_model_dir
-    base_model_dict = torch.load(os.path.join(base_model_dir, 'latest_ckpt.pt'), map_location=device)
+    base_model_dict = torch.load(
+        os.path.join(base_model_dir, 'latest_ckpt.pt'),
+        map_location=device,
+        weights_only=False,
+    )
     base_model_cfg = base_model_dict['config']
+
     with open(os.path.join(base_model_dir, 'grammar/PCFG.pkl'), 'rb') as f:
         pcfg = pkl.load(f)
-    base_model = GPT(base_model_cfg.model, pcfg.vocab_size)
 
-    # Load model parameters
+    # Build GPTConfig from the SimpleNamespace saved in the checkpoint
+    m = base_model_cfg.model
+    gpt_cfg = GPTConfig(
+        context_size = m.context_size,
+        n_layer      = m.n_layer,
+        n_head       = m.n_head,
+        n_embd       = m.n_embd,
+        bias         = m.bias,
+        mlp          = m.mlp,
+    )
+    base_model = GPT(gpt_cfg, pcfg.vocab_size)
     base_model.load_state_dict(base_model_dict['net'])
     base_model.to(device)
-    print("number of parameters: %.2fM" % (base_model.get_num_params()/1e6,))
+    base_model.eval()
 
-    # Define dataloader
+    n_params = sum(p.numel() for p in base_model.parameters())
+    print(f"Base model parameters: {n_params/1e6:.3f}M")
+
+    # ------------------------------------------------------------------ #
+    #  Dataloader (regenerate PCFG sentences on-the-fly)                 #
+    # ------------------------------------------------------------------ #
     dataloader = get_dataloader(
-        language=base_model_cfg.data.language,
-        config=base_model_cfg.data.config,
-        alpha=base_model_cfg.data.alpha,
-        prior_type=base_model_cfg.data.prior_type,
-        num_iters=base_model_cfg.data.num_iters * sae_cfg.data.batch_size,
-        max_sample_length=base_model_cfg.data.max_sample_length,
-        seed=base_model_cfg.seed,
-        batch_size=sae_cfg.data.batch_size,
-        num_workers=sae_cfg.data.num_workers,
+        language          = base_model_cfg.data.language,
+        config            = base_model_cfg.data.config,
+        alpha             = base_model_cfg.data.alpha,
+        prior_type        = base_model_cfg.data.prior_type,
+        num_iters         = base_model_cfg.data.num_iters * sae_cfg.data.batch_size,
+        max_sample_length = base_model_cfg.data.max_sample_length,
+        seed              = base_model_cfg.seed,
+        batch_size        = sae_cfg.data.batch_size,
+        num_workers       = sae_cfg.data.num_workers,
     )
 
-    # Define SAE
+    # ------------------------------------------------------------------ #
+    #  SAE                                                                #
+    # ------------------------------------------------------------------ #
     dimin = base_model_cfg.model.n_embd
     sae = SAE(
-        dimin=dimin,
-        width=dimin*sae_cfg.sae.exp_factor, 
-        sae_type=sae_cfg.sae.sae_type,
-        kval_topk=sae_cfg.sae.kval_topk if sae_cfg.sae.sae_type=='topk' else None,
-        normalize_decoder=(not sae_cfg.sae.sae_type == 'sparsemax_dist'),
-        )
+        dimin            = dimin,
+        width            = dimin * sae_cfg.sae.exp_factor,
+        sae_type         = sae_cfg.sae.sae_type,
+        kval_topk        = sae_cfg.sae.kval_topk if sae_cfg.sae.sae_type == 'topk' else None,
+        normalize_decoder= True,
+    )
     sae.to(device)
-    print("number of parameters: %.2fM" % (base_model.get_num_params()/1e6,))
+    n_sae = sum(p.numel() for p in sae.parameters())
+    print(f"SAE parameters: {n_sae/1e6:.3f}M  "
+          f"(type={sae_cfg.sae.sae_type}, width={dimin * sae_cfg.sae.exp_factor})")
 
-    # Optimizer
-    optimizer = torch.optim.AdamW(sae.parameters(), lr=sae_cfg.optimizer.learning_rate,
-        betas=(sae_cfg.optimizer.beta1, sae_cfg.optimizer.beta2),
-        weight_decay=sae_cfg.optimizer.weight_decay)
+    # ------------------------------------------------------------------ #
+    #  Optimiser                                                          #
+    # ------------------------------------------------------------------ #
+    optimizer = torch.optim.AdamW(
+        sae.parameters(),
+        lr           = sae_cfg.optimizer.learning_rate,
+        betas        = (sae_cfg.optimizer.beta1, sae_cfg.optimizer.beta2),
+        weight_decay = sae_cfg.optimizer.weight_decay,
+    )
 
-    # Train
-    train(sae_cfg, sae, base_model, dataloader, optimizer, device, encoder_reg=sae_cfg.sae.encoder_reg)
+    # ------------------------------------------------------------------ #
+    #  Train                                                              #
+    # ------------------------------------------------------------------ #
+    train(sae_cfg, sae, base_model, dataloader, optimizer, device,
+          encoder_reg=sae_cfg.sae.encoder_reg)
 
-    # Close wandb and log file
-    cleanup(sae_cfg, fp)
+    fp.close()
+    print("Training complete.")
+
+
+# ------------------------------------------------------------------ #
+#  Inline helpers (replaces utils.py dependency)                      #
+# ------------------------------------------------------------------ #
+
+def _cosine_warmup_lr(it, opt_cfg, total_steps):
+    """Return learning rate for current step."""
+    warmup = int(opt_cfg.warmup_iters)
+    max_lr = float(opt_cfg.learning_rate)
+    min_lr = float(opt_cfg.min_lr)
+    if it < warmup:
+        return max_lr * (it + 1) / max(warmup, 1)
+    if it >= total_steps:
+        return min_lr
+    progress = (it - warmup) / max(total_steps - warmup, 1)
+    return min_lr + 0.5 * (max_lr - min_lr) * (1.0 + math.cos(math.pi * progress))
+
+
+def _save_sae(sae_cfg, sae, optimizer, it):
+    tag  = sae_cfg.get("tag", "run")
+    stype = sae_cfg.sae.sae_type
+    out_dir = Path("trained_saes") / f"{tag}_{stype}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    torch.save({
+        'sae':       sae.state_dict(),
+        'optimizer': optimizer.state_dict(),
+        'step':      it,
+        'config':    OmegaConf.to_container(sae_cfg, resolve=True),
+    }, out_dir / f"sae_step{it:06d}.pt")
 
 
 def train(sae_cfg, sae, base_model, dataloader, optimizer, device, encoder_reg=True):
-    """
-    Training function
-    """
-    # Set SAE to train mode and base model to eval mode
     sae.train()
     base_model.eval()
-    
-    # Hook to get activations for SAE training
+
+    # Hook to capture layer-0 residual activations
     activations = []
     def getActivation():
-        """
-        Function to define hooks for storing activations.
-        """
         def hook(model, input, output):
             activations.append(output.detach().clone())
         return hook
 
-    # Attach hook to get activations
     act_hook = base_model.transformer.h[0].register_forward_hook(getActivation())
 
-    # Data type (bf16 for efficiency)
     dt = torch.bfloat16 if sae_cfg.bf16 else torch.float32
-
-    # Configuration
     total_steps = len(dataloader)
 
-    # Initialize SAE training log
-    train_log = {
-        'total': [],
-        'mse': [],
-        'reg': [],
-        'p_sparsity': [],
-        'lambda': []
-    }
+    train_log = {'total': [], 'mse': [], 'reg': [], 'p_sparsity': []}
 
-    # Some hparams variables
-    lr, it = 0.0, 0
-    if sae_cfg.sae.gamma_reg == 'default':
-        gamma_reg = 0.01 if sae_cfg.sae.sae_type == 'jumprelu' else 0.1
-    else:
-        gamma_reg = sae_cfg.sae.gamma_reg
-    print("Total training steps: ", total_steps)
-    print("Learning rate warmup steps: ", sae_cfg.optimizer.warmup_iters)
+    it = 0
+    gamma_reg = 0.1 if sae_cfg.sae.gamma_reg == 'default' else float(sae_cfg.sae.gamma_reg)
 
-    # Save initial SAE
-    save_sae(sae_cfg, sae, optimizer, it)
+    print(f"Total training steps : {total_steps}")
+    print(f"LR warmup steps      : {sae_cfg.optimizer.warmup_iters}")
+    print(f"gamma_reg            : {gamma_reg}")
 
-    # Training loop
+    _save_sae(sae_cfg, sae, optimizer, it)
+
     for sequences, _ in dataloader:
-        # if it > 1e5: # Training destabilizes after a certain point when the loss is too low, so we break
-        #     save_sae(sae_cfg, sae, optimizer, it)
-        #     break
+        lr = _cosine_warmup_lr(it, sae_cfg.optimizer, total_steps)
+        for g in optimizer.param_groups:
+            g['lr'] = lr
 
-        # Log train metrics
-        if it % sae_cfg.log.log_interval == 0:
-            train_log = log_sae_train(it, sae_cfg.deploy, lr, train_log)
+        inputs = sequences.to(device)
 
-        # Update LR
-        it, lr = update_cosine_warmup_lr(it, sae_cfg.optimizer, optimizer, total_steps)
-
-        # Get activations from input data
-        inputs = move_to_device([sequences], device)
-
-        # Loss computation
-        optimizer.zero_grad(set_to_none=True) # Set gradients to None
-        with torch.amp.autocast(device_type='cuda' if 'cuda' in device else 'cpu', dtype=dt): # Mixed precision
-
-            # Get activations
-            activations = [] # Reset activations
+        optimizer.zero_grad(set_to_none=True)
+        with torch.amp.autocast(
+            device_type='cuda' if 'cuda' in device else 'cpu', dtype=dt
+        ):
+            activations = []
             with torch.no_grad():
-                base_model(inputs) 
-                activations = activations[0][inputs < 60] # Pull out relevant tokens
+                base_model(inputs)
+                # Pull only content tokens (PoS IDs 0-59; masks out decorator/pad)
+                acts = activations[0][inputs < 60]
 
-            # Get SAE output
-            pred_activations, latent_code = sae(activations, return_hidden=True) 
+            pred_acts, latent_code = sae(acts, return_hidden=True)
 
-            ## Regularization loss
-            # ReLU: L1 
+            # Regularisation
             if sae.sae_type == 'relu':
                 loss_reg = torch.norm(latent_code, p=1, dim=-1).mean()
-
-            # Sparsemax: Distance based penalty
-            elif sae.sae_type == 'sparsemax_dist':
-
-                if encoder_reg: # distance based regularizer uses encoder weights
-                    dist_penalty_encoder = (
-                        activations.unsqueeze(1) - sae.Ae.unsqueeze(0)
-                        ).pow(2).sum(dim=-1)
-                    loss_reg = (dist_penalty_encoder * latent_code).sum(dim=-1).mean()
-
-                else: # use decoder weights in dist-based regularizer
-                    dist_penalty = (
-                        activations.unsqueeze(1) - sae.Ad.T.unsqueeze(0)
-                        ).pow(2).sum(dim=-1)
-                    loss_reg = (dist_penalty * latent_code).sum(dim=-1).mean()
-
-            # JumpReLU: L0 loss
-            elif sae.sae_type == 'jumprelu':
-                bandwidth = 1e-3
-                loss_reg = torch.mean(torch.sum(
-                    step_fn(latent_code, torch.exp(sae.logthreshold), bandwidth), 
-                    dim=-1))
-
-            # TopK: L0 loss
             elif sae.sae_type == 'topk':
-                loss_reg = torch.tensor([0.0], device=device)
-
+                loss_reg = torch.tensor(0.0, device=device)
             else:
-                raise ValueError('Invalid SAE type')
+                raise ValueError(f'Invalid SAE type: {sae.sae_type}')
 
-            ## MSE
-            loss_mse = F.mse_loss(
-                pred_activations, 
-                activations, 
-                reduction='sum'
-            ) / activations.shape[0]
+            # Reconstruction loss
+            loss_mse = F.mse_loss(pred_acts, acts, reduction='sum') / acts.shape[0]
 
-            ## Total loss
             loss = loss_mse + gamma_reg * loss_reg
 
-            ## Update model
-            loss.backward() # Compute gradients
-            if sae_cfg.optimizer.grad_clip > 0.0: # Gradient clipping
-                torch.nn.utils.clip_grad_norm_(sae.parameters(), sae_cfg.optimizer.grad_clip)
-            optimizer.step() # Update weights
+        loss.backward()
+        if sae_cfg.optimizer.grad_clip > 0.0:
+            torch.nn.utils.clip_grad_norm_(sae.parameters(), float(sae_cfg.optimizer.grad_clip))
+        optimizer.step()
 
-            ## Logging
-            train_log['total'].append(loss.item()) # Total loss
-            train_log['mse'].append(loss_mse.item()) # MSE loss
-            train_log['reg'].append(loss_reg.item()) # Reg loss
-            p_sparsity = (latent_code.abs() < 1e-5).sum() / latent_code.numel()
-            train_log['p_sparsity'].append(p_sparsity.item()) # Sparsity
-            train_log['lambda'].append(sae.lambda_val.data.item())
+        it += 1
+        train_log['total'].append(loss.item())
+        train_log['mse'].append(loss_mse.item())
+        train_log['reg'].append(loss_reg.item())
+        p_sparsity = (latent_code.abs() < 1e-5).sum() / latent_code.numel()
+        train_log['p_sparsity'].append(p_sparsity.item())
 
-        # Save model every few iterations
-        if it % sae_cfg.log.save_interval == 0:
-            save_sae(sae_cfg, sae, optimizer, it)
-    
-    # Save one last time
-    save_sae(sae_cfg, sae, optimizer, it)
+        if it % int(sae_cfg.log.log_interval) == 0:
+            avg_loss = sum(train_log['total'][-sae_cfg.log.log_interval:]) / sae_cfg.log.log_interval
+            print(f"step {it:6d}/{total_steps} | loss {avg_loss:.4f} | "
+                  f"mse {train_log['mse'][-1]:.4f} | "
+                  f"sparsity {train_log['p_sparsity'][-1]:.3f} | lr {lr:.2e}")
 
-    # Remove hook
+        if it % int(sae_cfg.log.save_interval) == 0:
+            _save_sae(sae_cfg, sae, optimizer, it)
+
+    _save_sae(sae_cfg, sae, optimizer, it)
     act_hook.remove()
 
 

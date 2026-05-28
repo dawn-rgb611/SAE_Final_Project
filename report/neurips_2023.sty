@@ -1,0 +1,26 @@
+% Minimal local NeurIPS 2023-style file for compilation in this environment.
+\NeedsTeXFormat{LaTeX2e}
+\ProvidesPackage{neurips_2023}[2023/03/31 NeurIPS 2023 style (local approximation)]
+\newif\if@preprint\@preprintfalse
+\DeclareOption{preprint}{\@preprinttrue}
+\DeclareOption{final}{\@preprintfalse}
+\ProcessOptions\relax
+\RequirePackage{times}
+\RequirePackage{geometry}
+\RequirePackage{fancyhdr}
+\RequirePackage{natbib}
+\RequirePackage{caption}
+\RequirePackage{titlesec}
+\geometry{letterpaper, margin=1in}
+\pagestyle{fancy}
+\fancyhf{}
+\lhead{SAE latent probes on synthetic data}
+\rhead{class project}
+\cfoot{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\titleformat{\section}{\normalfont\Large\bfseries}{\thesection}{1em}{}
+\titleformat{\subsection}{\normalfont\large\bfseries}{\thesubsection}{1em}{}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.5em}
+\date{}
+\endinput

@@ -195,3 +195,28 @@ logs/
 config/.DS_Store
 sae_results/
 results/
+
+# Generated model checkpoints (large binaries — do not commit)
+checkpoints/
+trained_saes/
+trained_models/
+
+# Pre-generated data splits
+data/splits/
+
+# Training logs
+*.log
+figures/train_scratch.log
+
+# LaTeX build artifacts
+*.aux
+*.out
+missfont.log
+main.log
+
+# Stale root-level files (build artifacts from old layout)
+main.aux
+main.out
+main.log
+missfont.log
+relu_lam_sweep_summary.png

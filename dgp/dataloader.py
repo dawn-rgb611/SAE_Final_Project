@@ -18,51 +18,32 @@ def get_dataloader(
                         'n_prepositions': 0,
                         'relative_clauses': False,
                         'transitive_verbs': False
-                        }, # config for PCFG. see below for other languages.
+                        },
         alpha: float = 1e5,
         prior_type: str = 'dirichlet',
-        num_iters: int=1e6,
-        max_sample_length: int=128,
+        num_iters: int = 1e6,
+        max_sample_length: int = 128,
         seed: int = 42,
-        batch_size: int = 32, 
+        batch_size: int = 32,
         num_workers: int = 4,
         ):
     """Define the PCFG dataloader.
 
     Args:
-        language: The language of the PCFG. One of ['english', 'expr', 'dyck1', 'dyck2'].
-        config: The configuration of the PCFG. The keys depend on the language.
-        * For 'english':
-            n_nouns: The number of nouns in the vocabulary.
-            n_verbs: The number of verbs in the vocabulary.
-            n_adjectives: The number of adjectives in the vocabulary.
-            n_pronouns: The number of pronouns in the vocabulary.
-            n_adverbs: The number of adverbs in the vocabulary.
-            n_conjunctions: The number of conjunctions in the vocabulary.
-            p_conjunctions: The probability of generating a conjunction.
-            n_prepositions: The number of prepositions in the vocabulary.
-            relative_clauses: Whether to generate relative clauses (as both adjectives and adverbs).
-            transitivity: Whether to distinguish transitive and intransitive verbs.
-        * For 'expr':
-            n_digits: The number of digits in the vocabulary.
-            n_ops: The number of operations in the vocabulary.
-            bracket: Whether to include brackets in the vocabulary.
-        * For 'dyck':
-            n_brackets: The number of types brackets in the vocabulary.
-            p_nest: The probability of nesting sequences. Should be ≤ 0.5.
-        alpha (float, optional): The concentration parameter for the Dirichlet distribution. Defaults to 1e5.
-        prior_type (str, optional): The type of prior distribution. Defaults to 'dirichlet'.
-        num_iters (int, optional): The number of iterations to make in the training loop per epoch. Defaults to 1e6.
-        max_sample_length (int, optional): The maximum length of a sequence. Defaults to 128.
-        seed (int, optional): The random seed. Defaults to 42.
-        batch_size (int, optional): The batch size. Defaults to 32.
-        num_workers (int, optional): The number of workers. Defaults to 4.
+        language: The language of the PCFG. One of ['english', 'expr', 'dyck'].
+        config: The configuration of the PCFG.
+        alpha (float): Concentration parameter for Dirichlet prior. Default 1e5 (near-uniform).
+        prior_type (str): Type of prior. Default 'dirichlet'.
+        num_iters (int): Number of samples per epoch.
+        max_sample_length (int): Maximum padded sequence length.
+        seed (int): Random seed.
+        batch_size (int): Batch size.
+        num_workers (int): DataLoader worker processes.
 
     Returns:
-        DataLoader: A pytorch compatible, PCFG dataloader.    
+        DataLoader: A PyTorch-compatible PCFG dataloader.
     """
 
-    # Create a dataset
     dataset = PCFGDataset(
             language=language,
             config=config,
@@ -71,12 +52,11 @@ def get_dataloader(
             num_iters=num_iters,
             max_sample_length=max_sample_length,
             seed=seed,
-        ) 
+        )
 
-    # Create a dataloader
     dataloader = DataLoader(
                 dataset,
-                sampler=torch.utils.data.RandomSampler(dataset, replacement=True), 
+                sampler=torch.utils.data.RandomSampler(dataset, replacement=True),
                 shuffle=False,
                 pin_memory=True,
                 batch_size=batch_size,
@@ -89,7 +69,7 @@ def get_dataloader(
 
 class PCFGDataset():
     def __init__(self,
-        language: str = 'english', # in ['english', 'expr', 'dyck']
+        language: str = 'english',
         config: dict = {'n_nouns': 10,
                         'n_verbs': 10,
                         'n_adjectives': 10,
@@ -99,51 +79,19 @@ class PCFGDataset():
                         'p_conjunctions': 0.15,
                         'n_prepositions': 0,
                         'relative_clauses': False,
-                        'transitive_verbs': False}, # config for PCFG. see below for other languages.
+                        'transitive_verbs': False},
         alpha: float = 1e5,
         prior_type: str = 'dirichlet',
-        num_iters: int=1e6,
-        max_sample_length: int=128,
+        num_iters: int = 1e6,
+        max_sample_length: int = 128,
         seed: int = 42,
         ):
-        """Define the PCFG dataset.
+        """Define the PCFG dataset."""
 
-        Args:
-            language: The language of the PCFG. One of ['english', 'expr', 'dyck1', 'dyck2'].
-            config: The configuration of the PCFG. The keys depend on the language.
-            * For 'english':
-                n_nouns: The number of nouns in the vocabulary.
-                n_verbs: The number of verbs in the vocabulary.
-                n_adjectives: The number of adjectives in the vocabulary.
-                n_pronouns: The number of pronouns in the vocabulary.
-                n_adverbs: The number of adverbs in the vocabulary.
-                n_conjunctions: The number of conjunctions in the vocabulary.
-                p_conjunctions: The probability of generating a conjunction.
-                n_prepositions: The number of prepositions in the vocabulary.
-                relative_clauses: Whether to generate relative clauses (as both adjectives and adverbs).
-                transitivity: Whether to distinguish transitive and intransitive verbs.
-            * For 'expr':
-                n_digits: The number of digits in the vocabulary.
-                n_ops: The number of operations in the vocabulary.
-                bracket: Whether to include brackets in the vocabulary.
-            * For 'dyck':
-                n_brackets: The number of types brackets in the vocabulary.
-                p_nest: The probability of nesting sequences. Should be ≤ 0.5.
-            alpha (float, optional): The concentration parameter for the Dirichlet distribution. Defaults to 1e5.
-            prior_type (str, optional): The type of prior distribution. Defaults to 'dirichlet'.
-            num_iters (int, optional): The number of iterations to make in the training loop per epoch. Defaults to 1e6.
-            max_sample_length (int, optional): The maximum length of a sequence. Defaults to 128.
-            seed (int, optional): The random seed. Defaults to 42.
-
-        Returns:
-            PCFGDataset: A PCFG dataset.
-        """
-
-        # Some setup details
         self.num_iters = int(num_iters)
         self.max_sample_length = max_sample_length
 
-        # Instructions / tasks (NOTE: this is where the code will be changed to add tasks)
+        # Task definitions (free generation only)
         self.tasks_dict = {}
         for n_task, task in enumerate(['freegen']):
             self.tasks_dict[f'Task{n_task}'] = task
@@ -160,29 +108,28 @@ class PCFGDataset():
             tasks=self.tasks_dict,
         )
 
-        # Instruction decorator
-        self.instruction_decorator = 'Task: {task_token} \n Ops: {ops} \n Out:' 
-        self.decorator_length = len(self.PCFG.tokenize_sentence(self.instruction_decorator.format(task_token='Task0', ops='<null>')))
+        # Instruction decorator: "Task: Task0 \n Ops: <null> \n Out:"
+        self.instruction_decorator = 'Task: {task_token} \n Ops: {ops} \n Out:'
+        self.decorator_length = len(self.PCFG.tokenize_sentence(
+            self.instruction_decorator.format(task_token='Task0', ops='<null>')
+        ))
 
-        ## Special tokens
-        # Pad token
+        # Special tokens
         self.pad_token = '<pad>'
         self.pad_token_id = self.PCFG.vocab['<pad>']
 
-        # Tokenize the task tokens
+        # Task token indices
         self.task_token_idx = {t: self.PCFG.tokenize_sentence(t)[0] for t in self.task_tokens}
 
-        # Define the PCFG generator
+        # PCFG sentence generator (infinite iterator)
         self.generator = self.PCFG.sentence_generator(num_of_samples=self.num_iters)
 
-        # Generation input template
+        # Input template for generation (used in inference/evals)
         self.template = torch.tensor(self.PCFG.tokenize_sentence('Task: Task0 \n Ops: <null> \n Out:'))
 
 
     def save_grammar(self, path_to_results: str):
-        """
-        Save the grammar underlying the dataset
-        """
+        """Save the grammar underlying the dataset."""
         base_dir = os.path.join(path_to_results, 'grammar')
         os.makedirs(base_dir, exist_ok=True)
         with open(os.path.join(base_dir, 'PCFG.pkl'), 'wb') as f:
@@ -190,36 +137,28 @@ class PCFGDataset():
 
 
     def load_grammar(self, path_to_results: str):
-        """
-        Load and override grammar of the dataset
-        """
+        """Load and override grammar of the dataset."""
         base_dir = os.path.join(path_to_results, 'grammar')
         with open(os.path.join(base_dir, 'PCFG.pkl'), 'rb') as f:
             self.PCFG = pkl.load(f)
 
 
     def __len__(self):
-        """
-        Return the number of iterations made in the training loop per epoch.
-        """
         return self.num_iters
 
 
     def __getitem__(self, index):
-        """
-        Get the next sequence from the PCFG generator.
-        """
-        
-        while True:
+        """Get the next padded, decorated sequence from the PCFG generator."""
 
-            # Generate a sequence from the PCFG
+        while True:
+            # Generate next sentence
             sequence = self.generator.__next__()
 
-            # Tokenize the sequence
+            # Tokenize
             sequence = torch.tensor(self.PCFG.tokenize_sentence(sequence))
             seq_length = float(sequence.size(0))
 
-            # Define instruction (NOTE: kept null for now, but the code can be changed here to implement tasks)
+            # Build instruction prefix
             task_token = np.random.choice(self.task_tokens, p=self.prior_over_tasks)
             if task_token == 'Task0':
                 ops = '<null>'
@@ -227,25 +166,24 @@ class PCFGDataset():
                 raise ValueError(f"Invalid task token: {task_token}")
             instr = torch.tensor(self.PCFG.tokenize_sentence(
                 self.instruction_decorator.format(task_token=task_token, ops=ops)
-                ))
+            ))
 
-            # Concatenate the instruction to the sequence
+            # Prepend decorator and append <eos>
             sequence = torch.cat((
                 instr,
                 sequence,
                 torch.tensor([self.PCFG.vocab['<eos>']])
-                ))
+            ))
 
-            # Truncate the sequence if it is longer than the max sequence length
+            # Accept only sequences that fit within max_sample_length (with buffer)
             if sequence.size(0) > self.max_sample_length - 10:
-                pass
-
-            # Pad the sequence to the max sequence length with <pad>
+                pass  # Retry — sentence too long
             else:
+                # Pad to max_sample_length
                 sequence = torch.cat((
-                    sequence, 
+                    sequence,
                     torch.tensor([self.pad_token_id] * (self.max_sample_length - len(sequence)))
-                    ))
+                ))
                 break
 
         return sequence, seq_length

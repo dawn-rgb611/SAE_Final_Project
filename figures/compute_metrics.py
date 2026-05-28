@@ -4,11 +4,11 @@ sys.path.append('..')
 import torch
 from dgp import get_dataloader
 import os
-from model import GPT
+from pathlib import Path
+from custom_gpt_model import GPT, GPTConfig
 import pickle as pkl
 from sae import SAE
 import torch.nn.functional as F
-from sklearn.cluster import spectral_clustering as sc
 import numpy as np
 
 # Some global variables
@@ -17,39 +17,109 @@ pos_order = ['Noun', 'Pro.', 'Verb', 'Adv.', 'Adj.', 'Conj.']
 
 
 ### Fetch model / SAE
-def get_sae(sae_id, base_model_cfg):
-    """
-    Function to fetch the SAE model.
-    """
-    sae_dict = torch.load('../trained_saes/final/'+sae_id+'/latest_ckpt.pt', map_location='cpu', weights_only=False)
-    sae_cfg = sae_dict['config']
+def _parse_sae_cfg(sae_cfg):
+    if isinstance(sae_cfg, dict):
+        sae_type   = sae_cfg['sae']['sae_type']
+        exp_factor = sae_cfg['sae']['exp_factor']
+        kval_topk  = sae_cfg['sae'].get('kval_topk')
+        gamma_reg  = sae_cfg['sae'].get('gamma_reg')
+    else:
+        sae_type   = sae_cfg.sae.sae_type
+        exp_factor = sae_cfg.sae.exp_factor
+        kval_topk  = getattr(sae_cfg.sae, 'kval_topk', None)
+        gamma_reg  = getattr(sae_cfg.sae, 'gamma_reg', None)
+    return sae_type, exp_factor, kval_topk, gamma_reg
 
-    # Broad info to characterize the SAE
+
+def _build_sae(sae_dict, base_model_cfg):
+    """Instantiate and load an SAE from a loaded checkpoint dict."""
+    sae_type, exp_factor, kval_topk, gamma_reg = _parse_sae_cfg(sae_dict['config'])
     sae_info = {}
-    if sae_cfg.sae.sae_type == 'sparsemax_dist':
-        sae_info['type'] = 'SpaDE'
-        sae_info['gamma'] = sae_cfg.sae.gamma_reg
-    elif sae_cfg.sae.sae_type == 'relu':
+    if sae_type == 'relu':
         sae_info['type'] = 'ReLU'
-        sae_info['gamma'] = sae_cfg.sae.gamma_reg
-    elif sae_cfg.sae.sae_type == 'jumprelu':
-        sae_info['type'] = 'JumpReLU'
-        sae_info['gamma'] = sae_cfg.sae.gamma_reg
-    elif sae_cfg.sae.sae_type == 'topk':
+        sae_info['gamma'] = gamma_reg
+    elif sae_type == 'topk':
         sae_info['type'] = 'TopK'
-        sae_info['K'] = sae_cfg.sae.kval_topk
-
-    # Load the SAE model
+        sae_info['K'] = kval_topk
+    else:
+        raise ValueError(f"Unsupported SAE type: {sae_type}")
     sae = SAE(
-            dimin=base_model_cfg.model.n_embd,
-            width=base_model_cfg.model.n_embd*sae_cfg.sae.exp_factor, 
-            sae_type=sae_cfg.sae.sae_type,
-            kval_topk=sae_cfg.sae.kval_topk if sae_cfg.sae.sae_type=='topk' else None,
-            normalize_decoder=(not sae_cfg.sae.sae_type == 'sparsemax_dist'),
-            )
+        dimin=base_model_cfg.model.n_embd,
+        width=base_model_cfg.model.n_embd * exp_factor,
+        sae_type=sae_type,
+        kval_topk=kval_topk if sae_type == 'topk' else None,
+        normalize_decoder=True,
+    )
     sae.load_state_dict(sae_dict['sae'])
-
     return sae.eval().to(device), sae_info
+
+
+def get_sae(sae_dir, base_model_cfg):
+    """Load an SAE from a directory (locally trained or paper's pre-trained)."""
+    sae_dir = Path(sae_dir)
+    ckpt_files = sorted(sae_dir.glob('sae_step*.pt'))
+    if not ckpt_files:
+        ckpt_files = list(sae_dir.glob('latest_ckpt.pt'))
+    if not ckpt_files:
+        raise FileNotFoundError(f"No SAE checkpoints in {sae_dir}")
+    sae_dict = torch.load(ckpt_files[-1], map_location='cpu', weights_only=False)
+    return _build_sae(sae_dict, base_model_cfg)
+
+
+def select_checkpoints(sae_dir, n_sweep=12):
+    """Return a list of checkpoint paths to evaluate for an SAE directory.
+
+    ReLU: sample n_sweep evenly-spaced checkpoints (skip step 0) to capture
+    L0 variation as training progresses.
+    TopK: L0 is fixed at K, so return the last checkpoint of each distinct K phase.
+    """
+    sae_dir = Path(sae_dir)
+    ckpt_files = sorted(sae_dir.glob('sae_step*.pt'))
+    if not ckpt_files:
+        return list(sae_dir.glob('latest_ckpt.pt'))
+
+    probe = torch.load(ckpt_files[min(1, len(ckpt_files)-1)], map_location='cpu', weights_only=False)
+    sae_type, _, _, _ = _parse_sae_cfg(probe['config'])
+
+    if sae_type == 'topk':
+        return _last_per_hparam(ckpt_files)
+    else:
+        # For ReLU, L0 varies during training — sample evenly (skip step 0).
+        candidates = ckpt_files[1:]  # skip step 0 (random init)
+        if len(candidates) <= n_sweep:
+            return candidates
+        step = max(1, len(candidates) // (n_sweep - 1))
+        selected = list(candidates[::step][:n_sweep - 1])
+        if ckpt_files[-1] not in selected:
+            selected.append(ckpt_files[-1])
+        return selected
+
+
+def select_checkpoints_by_hparam(sae_dir):
+    """Return the last (best-converged) checkpoint for each distinct gamma/K value.
+
+    Used by compute_corrmaps.py to produce one corrmap per hyperparameter setting.
+    """
+    sae_dir = Path(sae_dir)
+    ckpt_files = sorted(sae_dir.glob('sae_step*.pt'))
+    if not ckpt_files:
+        return list(sae_dir.glob('latest_ckpt.pt'))
+    return _last_per_hparam(ckpt_files)
+
+
+def _last_per_hparam(ckpt_files):
+    """Probe a subset of checkpoints to find the last file per gamma/K phase."""
+    probe_step = max(1, len(ckpt_files) // 30)
+    probes = list(ckpt_files[::probe_step])
+    if ckpt_files[-1] not in probes:
+        probes.append(ckpt_files[-1])
+    hparam_to_last = {}
+    for cp in probes:
+        d = torch.load(cp, map_location='cpu', weights_only=False)
+        sae_type, _, k, gamma = _parse_sae_cfg(d['config'])
+        key = str(k) if sae_type == 'topk' else str(gamma)
+        hparam_to_last[key] = cp
+    return list(hparam_to_last.values())
 
 
 ### Functions to get activations or sparse codes
@@ -205,14 +275,24 @@ def latents_characterization(pos_latent_codes, is_relu=False):
 # Main function
 if __name__ == "__main__":
 
-    # Load the base model
-    base_model_dir = '../trained_models/final/5fr59ylf'
+    # Load the base model (produced by train_gpt.py)
+    base_model_dir = '../checkpoints/gpt'
     base_model_dict = torch.load(os.path.join(base_model_dir, 'latest_ckpt.pt'), map_location='cpu', weights_only=False)
     base_model_cfg = base_model_dict['config']
 
     with open(os.path.join(base_model_dir, 'grammar/PCFG.pkl'), 'rb') as f:
         pcfg = pkl.load(f)
-    base_model = GPT(base_model_cfg.model, pcfg.vocab_size)
+
+    m = base_model_cfg.model
+    gpt_cfg = GPTConfig(
+        context_size=m.context_size,
+        n_layer=m.n_layer,
+        n_head=m.n_head,
+        n_embd=m.n_embd,
+        bias=m.bias,
+        mlp=m.mlp,
+    )
+    base_model = GPT(gpt_cfg, pcfg.vocab_size)
     base_model.load_state_dict(base_model_dict['net'])
     base_model.to(device)
     base_model = base_model.eval()
@@ -227,7 +307,7 @@ if __name__ == "__main__":
         max_sample_length=base_model_cfg.data.max_sample_length,
         seed=base_model_cfg.seed,
         batch_size=256,
-        num_workers=4,
+        num_workers=0,
     )
 
     for sequences, seq_lengths in dataloader:
@@ -239,30 +319,53 @@ if __name__ == "__main__":
     # Get the activations
     token_activations, pos_acts = getActivations(base_model, sequences, pos_masks, pos_idxs)
 
+    # Auto-discover all locally trained SAE directories.
+    # Skip 'final/' (paper's pre-trained SAEs, incompatible with our GPT) and
+    # 'scratch_*' (contaminated mixed-gamma/K runs superseded by clean tagged runs).
+    _SKIP_DIRS = {'final', 'scratch_relu', 'scratch_topk'}
+    sae_root = Path('../trained_saes')
+    sae_dirs = sorted([
+        d for d in sae_root.iterdir()
+        if d.is_dir() and d.name not in _SKIP_DIRS
+    ])
+    if not sae_dirs:
+        raise RuntimeError(
+            "No trained SAEs found in trained_saes/. "
+            "Run train_saes.py first (see CLAUDE.md Step 3)."
+        )
+
     # Compile results
-    results_dict = {'ReLU': {}, 'JumpReLU': {}, 'SpaDE': {}, 'TopK': {}}
-    for sae_id in ['ftg9224x','043mcjiv','5ovxwk0l','j3mwrie4','b87pr4vt','moz259dl',
-                   'ldx6ldtt','yyfn9ayz','kzoi5gtj','g5rsdm25','p9sk9kne','w7ukpaol',
-                   '8fffwb9h','hhhc77le','fz5wun7o','10k1e6dl','6xk5r9rz','ozskq6ir',
-                   'dkzwtbvr','zpl33gr8', 'z9r8qnqe', 'za0zh9yj', '898iol2k']:
+    results_dict = {'ReLU': {}, 'TopK': {}}
+    for sae_dir in sae_dirs:
+        # Use the single best-converged checkpoint per gamma/K (same logic for both
+        # ReLU and TopK).  This gives one data point per hyperparameter setting on
+        # the L0-NMSE tradeoff curve, which is what the paper figures show.
+        ckpts_to_eval = select_checkpoints_by_hparam(sae_dir)
+        print(f"Evaluating {sae_dir.name}: {len(ckpts_to_eval)} checkpoint(s) ...")
 
-        # Define SAE
-        sae, sae_info = get_sae(sae_id, base_model_cfg)
+        for ckpt_path in ckpts_to_eval:
+            sae_dict = torch.load(ckpt_path, map_location='cpu', weights_only=False)
+            sae, sae_info = _build_sae(sae_dict, base_model_cfg)
 
-        # Compute metrics over the population
-        variance_remaining, nmse, L0, percent_dead = compute_population_metrics(token_activations, sae)
+            # Compute metrics over the population
+            variance_remaining, nmse, L0, percent_dead = compute_population_metrics(token_activations, sae)
 
-        # Compute metrics by PoS
-        pos_latent_codes, pos_results = compute_pos_metrics(pos_acts, pos_masks, sae)
+            # Compute metrics by PoS
+            pos_latent_codes, pos_results = compute_pos_metrics(pos_acts, pos_masks, sae)
 
-        # Stable rank and monosemanticity
-        stable_rank_data, stable_rank_latents, f1_scores_per_concept, mean_monosemanticity, std_monosemanticity = latents_characterization(pos_latent_codes, is_relu=(sae_info['type']=='ReLU'))
+            # Stable rank and monosemanticity
+            stable_rank_data, stable_rank_latents, f1_scores_per_concept, mean_monosemanticity, std_monosemanticity = latents_characterization(pos_latent_codes, is_relu=(sae_info['type']=='ReLU'))
 
-        # Assemble results
-        name = str(sae_info['K']) if sae_info['type'] == 'TopK' else str(sae_info['gamma'])
-        results_dict[sae_info['type']].update({
-            name: {
-                'run_id': sae_id,
+            # Key: gamma value for ReLU (e.g. "0.1"), K value for TopK (e.g. "8").
+            # One entry per hyperparameter setting — clean for tradeoff-curve plots.
+            if sae_info['type'] == 'TopK':
+                name = str(sae_info['K'])
+            else:
+                name = str(sae_info['gamma'])
+
+            print(f"  {ckpt_path.name}: L0={L0:.1f}, nmse={nmse:.4f}, key={name!r}")
+            entry = {
+                'run_dir': str(ckpt_path),
                 'variance_remaining': variance_remaining,
                 'nmse': nmse,
                 'L0': L0,
@@ -273,9 +376,25 @@ if __name__ == "__main__":
                 'std_monosemanticity': std_monosemanticity,
                 'per_pos_results': pos_results,
                 'f1_scores': f1_scores_per_concept,
-                }
-            })
+            }
+            # Store gamma/K so the notebook can resolve the corrmap filename
+            if sae_info['type'] == 'ReLU':
+                entry['gamma'] = str(sae_info['gamma'])
+            else:
+                entry['K'] = str(sae_info['K'])
+            results_dict[sae_info['type']][name] = entry
+
+    # Compute and save per-PoS singular values for NMSE insets in the notebook
+    per_concept_svals = {}
+    for pos in pos_order:
+        acts = pos_acts[pos].float()  # (n_tokens, n_embd)
+        s = torch.linalg.svdvals(acts)
+        per_concept_svals[pos] = s.cpu().numpy()
+    with open('per_concept_acts_svals.pkl', 'wb') as f:
+        pkl.dump(per_concept_svals, f)
+    print("Saved per_concept_acts_svals.pkl")
 
     # Save results
     with open('results.pkl', 'wb') as f:
         pkl.dump(results_dict, f)
+    print("Saved results.pkl")

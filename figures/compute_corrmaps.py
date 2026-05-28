@@ -1,11 +1,11 @@
 import sys
 sys.path.append('..')
-import os
 
 import torch
 from dgp import get_dataloader
 import os
-from model import GPT
+from pathlib import Path
+from custom_gpt_model import GPT, GPTConfig
 import pickle as pkl
 from sae import SAE
 import torch.nn.functional as F
@@ -17,7 +17,7 @@ from sklearn.decomposition import PCA
 pca = PCA(n_components=3)
 
 # Some global variables
-device = torch.device("cuda:5" if torch.cuda.is_available() else "cpu")
+device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 pos_order = ['Noun', 'Pro.', 'Verb', 'Adv.', 'Adj.', 'Conj.']
 titlefont = 10
 axisfont = 8
@@ -33,40 +33,8 @@ pos_colors = {
 colors_list = torch.tensor([pos_colors[pos] for pos in pos_order]).to(device).float()
 
 
-### Fetch model / SAE
-def get_sae(sae_id, base_model_cfg):
-    """
-    Function to fetch the SAE model.
-    """
-    sae_dict = torch.load('../trained_saes/final/'+sae_id+'/latest_ckpt.pt', map_location='cpu', weights_only=False)
-    sae_cfg = sae_dict['config']
-
-    # Broad info to characterize the SAE
-    sae_info = {}
-    if sae_cfg.sae.sae_type == 'sparsemax_dist':
-        sae_info['type'] = 'SpaDE'
-        sae_info['gamma'] = sae_cfg.sae.gamma_reg
-    elif sae_cfg.sae.sae_type == 'relu':
-        sae_info['type'] = 'ReLU'
-        sae_info['gamma'] = sae_cfg.sae.gamma_reg
-    elif sae_cfg.sae.sae_type == 'jumprelu':
-        sae_info['type'] = 'JumpReLU'
-        sae_info['gamma'] = sae_cfg.sae.gamma_reg
-    elif sae_cfg.sae.sae_type == 'topk':
-        sae_info['type'] = 'TopK'
-        sae_info['K'] = sae_cfg.sae.kval_topk
-
-    # Load the SAE model
-    sae = SAE(
-            dimin=base_model_cfg.model.n_embd,
-            width=base_model_cfg.model.n_embd*sae_cfg.sae.exp_factor, 
-            sae_type=sae_cfg.sae.sae_type,
-            kval_topk=sae_cfg.sae.kval_topk if sae_cfg.sae.sae_type=='topk' else None,
-            normalize_decoder=(not sae_cfg.sae.sae_type == 'sparsemax_dist'),
-            )
-    sae.load_state_dict(sae_dict['sae'])
-
-    return sae.eval().to(device), sae_info
+### Fetch model / SAE — reuse selection logic from compute_metrics
+from compute_metrics import select_checkpoints_by_hparam, _build_sae
 
 
 ### Functions to get activations or sparse codes
@@ -472,14 +440,24 @@ def plot_latents_pca(latents_to_pos, f1_scores, latents_stack, sae_hparam, save_
 # Main function
 if __name__ == "__main__":
 
-    # Load the base model
-    base_model_dir = '../trained_models/final/5fr59ylf'
+    # Load the base model (produced by train_gpt.py)
+    base_model_dir = '../checkpoints/gpt'
     base_model_dict = torch.load(os.path.join(base_model_dir, 'latest_ckpt.pt'), map_location='cpu', weights_only=False)
     base_model_cfg = base_model_dict['config']
 
     with open(os.path.join(base_model_dir, 'grammar/PCFG.pkl'), 'rb') as f:
         pcfg = pkl.load(f)
-    base_model = GPT(base_model_cfg.model, pcfg.vocab_size)
+
+    m = base_model_cfg.model
+    gpt_cfg = GPTConfig(
+        context_size=m.context_size,
+        n_layer=m.n_layer,
+        n_head=m.n_head,
+        n_embd=m.n_embd,
+        bias=m.bias,
+        mlp=m.mlp,
+    )
+    base_model = GPT(gpt_cfg, pcfg.vocab_size)
     base_model.load_state_dict(base_model_dict['net'])
     base_model.to(device)
     base_model = base_model.eval()
@@ -494,7 +472,7 @@ if __name__ == "__main__":
         max_sample_length=base_model_cfg.data.max_sample_length,
         seed=base_model_cfg.seed,
         batch_size=256,
-        num_workers=4,
+        num_workers=0,
     )
 
     for sequences, seq_lengths in dataloader:
@@ -506,39 +484,48 @@ if __name__ == "__main__":
     # Get the activations
     token_activations, pos_acts = getActivations(base_model, sequences, pos_masks, pos_idxs)
 
-    # Compile results
-    results_dict = {'ReLU': {}, 'JumpReLU': {}, 'SpaDE': {}, 'TopK': {}}
-    for sae_id in ['ftg9224x','043mcjiv','5ovxwk0l','j3mwrie4','b87pr4vt','moz259dl',
-                   'ldx6ldtt','yyfn9ayz','kzoi5gtj','g5rsdm25','p9sk9kne','w7ukpaol',
-                   '8fffwb9h','hhhc77le','fz5wun7o','10k1e6dl','6xk5r9rz','ozskq6ir',
-                   'dkzwtbvr','zpl33gr8', 'z9r8qnqe', 'za0zh9yj', '898iol2k']:
+    # Auto-discover all locally trained SAE directories.
+    # Skip 'final/' (paper's pre-trained SAEs) and 'scratch_*' (contaminated runs).
+    _SKIP_DIRS = {'final', 'scratch_relu', 'scratch_topk'}
+    sae_root = Path('../trained_saes')
+    sae_dirs = sorted([
+        d for d in sae_root.iterdir()
+        if d.is_dir() and d.name not in _SKIP_DIRS
+    ])
+    if not sae_dirs:
+        raise RuntimeError(
+            "No trained SAEs found in trained_saes/. "
+            "Run train_saes.py first (see CLAUDE.md Step 3)."
+        )
 
-        # Define SAE
-        sae, sae_info = get_sae(sae_id, base_model_cfg)
+    for sae_dir in sae_dirs:
+        # One corrmap per distinct gamma/K value (best-converged checkpoint per phase)
+        ckpts_to_eval = select_checkpoints_by_hparam(sae_dir)
+        print(f"Plotting {sae_dir.name}: {len(ckpts_to_eval)} gamma/K value(s) ...")
 
-        # Compute metrics over the population
-        _, nmse, L0, percent_dead = compute_population_metrics(token_activations, sae)
+        for ckpt_path in ckpts_to_eval:
+            sae_dict = torch.load(ckpt_path, map_location='cpu', weights_only=False)
+            sae, sae_info = _build_sae(sae_dict, base_model_cfg)
 
-        # Compute metrics by PoS
-        pos_latent_codes = compute_pos_latent_codes(pos_acts, pos_masks, sae)
+            _, nmse, L0, percent_dead = compute_population_metrics(token_activations, sae)
+            pos_latent_codes = compute_pos_latent_codes(pos_acts, pos_masks, sae)
+            stable_rank_data, data_corrmap, stable_rank_latents, latents_corrmap, latents_to_pos, latents_stack, data_stack, f1_scores = latents_characterization(pos_latent_codes, n_pos)
 
-        # Stable rank and monosemanticity
-        stable_rank_data, data_corrmap, stable_rank_latents, latents_corrmap, latents_to_pos, latents_stack, data_stack, f1_scores = latents_characterization(pos_latent_codes, n_pos)
+            save_dir = Path('corrmaps') / sae_info['type']
+            save_dir.mkdir(parents=True, exist_ok=True)
 
-        # Save directory
-        save_path = 'corrmaps/{}/'.format(sae_info['type'])
-        os.makedirs(save_path, exist_ok=True)
+            # Name by gamma/K value so filenames are human-readable and match
+            # the corrmap lookup in main_figures.ipynb
+            if sae_info['type'] == 'TopK':
+                tag = f"K_{sae_info['K']}"
+            else:
+                tag = f"gamma_{sae_info['gamma']}"
 
-        # Plot the correlation map
-        save_path = save_path+'K_{}'.format(sae_info['K']) if sae_info['type'] == 'TopK' else save_path+'gamma_{}'.format(sae_info['gamma'])
-        sae_hparam = r'$L_0={:.1f}$'.format(L0)
-        # if sae_info['type'] == 'TopK':
-        #     sae_hparam = r'$k={}$'.format(sae_info['K'])
-        # else:
-        #     sae_hparam = r'$\gamma={}$'.format(sae_info['gamma'])
+            save_base = str(save_dir / tag)
+            sae_hparam = r'$\gamma={}, L_0={:.1f}$'.format(sae_info.get('gamma', sae_info.get('K')), L0)
+            print(f"  {ckpt_path.name}: {tag}, L0={L0:.1f} → {save_base}_data.png")
 
-        # Plot the data and latents
-        plot_data_corrmap(data_corrmap, sae_hparam, n_pos, save_path+'_data.png')
-        plot_data_pca(data_stack, latents_to_pos, sae_hparam, save_path+'_data_pca')
-        plot_latents_corrmap(latents_corrmap, latents_to_pos, latents_stack, sae_hparam, save_path+'_latents.png')
-        plot_latents_pca(latents_to_pos, f1_scores, latents_stack, sae_hparam, save_path+'_latents_pca')
+            plot_data_corrmap(data_corrmap, sae_hparam, n_pos, save_base + '_data.png')
+            plot_data_pca(data_stack, latents_to_pos, sae_hparam, save_base + '_data_pca')
+            plot_latents_corrmap(latents_corrmap, latents_to_pos, latents_stack, sae_hparam, save_base + '_latents.png')
+            plot_latents_pca(latents_to_pos, f1_scores, latents_stack, sae_hparam, save_base + '_latents_pca')

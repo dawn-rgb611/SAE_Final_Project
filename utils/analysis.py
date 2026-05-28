@@ -54,7 +54,18 @@ def get_sae(path, idx):
     cfg = state_dict['config']
     embedding_size = cfg.model.n_embd
     args = json.load(open(os.path.join(path, f'sae_{idx}/config.json')))
-    sae = SAE(embedding_size, args['exp_factor'] * embedding_size, pre_bias=args['pre_bias'], k=args['k'], sparsemax=args['sparsemax'], norm=args['norm']).to('cpu')
+    sae_type = args.get('sae_type')
+    if sae_type is None:
+        sae_type = 'topk' if args.get('k', 0) else 'relu'
+    if sae_type not in {'relu', 'topk'}:
+        raise ValueError(f"Unsupported SAE type in config: {sae_type}")
+    sae = SAE(
+        embedding_size,
+        args['exp_factor'] * embedding_size,
+        sae_type=sae_type,
+        kval_topk=args['k'] if sae_type == 'topk' else None,
+        normalize_decoder=args.get('norm', False),
+    ).to('cpu')
     state_dict = torch.load(os.path.join(path, f'sae_{idx}/model.pth'), map_location='cpu')
     sae.load_state_dict(state_dict)
     sae.eval()

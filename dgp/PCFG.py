@@ -120,7 +120,7 @@ class PCFG:
                 postfix: Whether the grammar is postfix or prefix.
             * For 'dyck':
                 n_brackets: The number of types brackets in the vocabulary.
-                p_nest: The probability of nesting sequences. Should be ≤ 0.5.
+                p_nest: The probability of nesting sequences. Should be <= 0.5.
             alpha: The concentration parameter for the Dirichlet distribution.
             prior_type: The type of prior distribution.
             tasks: The tasks to perform.
@@ -137,7 +137,7 @@ class PCFG:
         self.language = language
         self.alpha = alpha
         self.prior_type = prior_type
-        
+
         # Grammar
         self.production_rules = None
         self.lexical_symbolic_rules = None
@@ -189,7 +189,7 @@ class PCFG:
             raise ValueError(f"Language {language} not supported. Options are ['english', 'expr', 'dyck1', 'dyck2'].")
 
         # Tasks
-        self.tasks = tasks
+        self.tasks = tasks if tasks is not None else {}
 
         # Set the vocabulary
         self.vocab, self.id_to_token_map, self.vocab_size = self.gather_vocabulary()
@@ -199,7 +199,7 @@ class PCFG:
 
 
     def create_grammar_english(
-            self, 
+            self,
             n_nouns: int,
             n_verbs: int,
             n_adjectives: int,
@@ -211,23 +211,7 @@ class PCFG:
             relative_clauses: bool,
             transitivity: bool,
             ):
-        """Define the PCFG grammar.
-
-        Args:
-            n_nouns: The number of nouns in the vocabulary.
-            n_verbs: The number of verbs in the vocabulary.
-            n_adjectives: The number of adjectives in the vocabulary.
-            n_pronouns: The number of pronouns in the vocabulary.
-            n_adverbs: The number of adverbs in the vocabulary.
-            n_conjunctions: The number of conjunctions in the vocabulary.
-            p_conjunctions: The probability of generating a conjunction.
-            n_prepositions: The number of prepositions in the vocabulary.
-            relative_clauses: Whether to generate relative clauses (as both adjectives and adverbs).
-            transitivity: Whether to distinguish transitive and intransitive verbs.
-
-        Returns:
-            The PCFG grammar.
-        """
+        """Define the PCFG grammar."""
 
         # Define production rules
         self.production_rules = """
@@ -248,7 +232,7 @@ class PCFG:
         if n_prepositions > 0:
             pp_expansions = {'P NP': 1}
             expansions.update({'PP': pp_expansions})
-        
+
         n = 1 + sum([relative_clauses, n_prepositions > 0]) # 1 for Adj N or VP Adv
         p = eval(f'{(0.6 - p_conjunctions)/n:0.2f}') # 0.4 for Pro, N or TV, IV
         # Assign probabilities to NP expansions
@@ -276,7 +260,7 @@ class PCFG:
 
         self.lexical_symbolic_rules = ""
 
-        ## Define lexical rules)
+        ## Define lexical rules
         symbol_types = ['N'] + (['TV', 'IV'] if transitivity else ['V']) + ['Adj', 'Pro', 'Adv', 'Conj']
         n_symbol_to_tokens = [n_nouns] + ([n_verbs // 2,  (n_verbs - n_verbs // 2)] if self.transitivity else [n_verbs]) + [n_adjectives, n_pronouns, n_adverbs, n_conjunctions]
         token_prefix = ['noun'] + (['tverb', 'iverb'] if transitivity else ['verb']) + ['adj', 'pro', 'adv', 'conj']
@@ -296,26 +280,17 @@ class PCFG:
                 rhs_symbol += f"'{prefix}{i}' [{prior_over_symbol[i]}] | "
             rhs_symbol = rhs_symbol[:-3]
             self.lexical_symbolic_rules += f"{symbol_type} -> {rhs_symbol} \n"
-        
+
         # Create the grammar
         return ProbabilisticGenerator.fromstring(self.production_rules + self.lexical_symbolic_rules)
 
     def create_grammar_expr(
-            self, 
+            self,
             n_digits: int,
             n_ops: int,
             postfix: bool,
             ):
-        """Define the PCFG grammar.
-
-        Args:
-            n_digits: The number of digits in the vocabulary.
-            n_ops: The number of operations in the vocabulary.
-            postfix: Whether the grammar is postfix or prefix.
-
-        Returns:
-            The PCFG grammar.
-        """
+        """Define the PCFG grammar for arithmetic expressions."""
 
         # Define production rules
         self.production_rules = """
@@ -329,7 +304,7 @@ class PCFG:
             self.production_rules += """
                     OpExpr -> UnOp Expr [0.33] | BinOp Expr Expr [0.33] | TernOp Expr Expr Expr [0.34]
                     """
-        
+
         self.lexical_symbolic_rules = ""
 
         ## Define lexical rules
@@ -349,24 +324,14 @@ class PCFG:
         return ProbabilisticGenerator.fromstring(self.production_rules + self.lexical_symbolic_rules)
 
     def create_grammar_dyck(
-            self, 
+            self,
             n_brackets: int,
             p_nest: float
             ):
-        """Define the PCFG grammar.
-
-        Args:
-            n_brackets: The number of types brackets in the vocabulary.
-            p_nest: The probability of nesting sequences. Should be ≤ 0.5.
-
-        Returns:
-            The PCFG grammar.
-        """
+        """Define the PCFG grammar for Dyck language."""
 
         # Define production rules
         p = 0.30
-        # Probability of generating a new bracket.
-        # This is the highest probability that doesn't lead to infinite recursion.
         self.production_rules = f"""
                 S -> S S [{p}]"""
         remaining_p = 1 - p
@@ -378,7 +343,7 @@ class PCFG:
 
         for i in range(n_brackets):
             self.production_rules += f"Brack{i} -> 'o{i}' S 'c{i}' [{p_nest:.2f}] | 'o{i}' 'c{i}' [{1-p_nest:.2f}]\n"
-        
+
         self.lexical_symbolic_rules = ""
 
         # Create the grammar
@@ -386,11 +351,7 @@ class PCFG:
 
 
     def gather_vocabulary(self):
-        """Gather the vocabulary from the concept classes.
-
-        Returns:
-            The vocabulary.
-        """
+        """Gather the vocabulary from the concept classes."""
 
         # Gather concept classes' vocabulary
         vocab = {}
@@ -424,7 +385,7 @@ class PCFG:
                     vocab_size += 1
         vocab_size = len(vocab)
 
-        # Add special tokens to be used for defining sequences in dataloader
+        # Add special tokens
         for special_token in ['<pad>', 'Task:', '<null>', 'Ops:', 'Out:', '\n', '<eos>', '<sep>']:
             vocab[special_token] = vocab_size
             vocab_size += 1
@@ -441,75 +402,39 @@ class PCFG:
 
 
     def tokenize_sentence(self, sentence: str) -> List[int]:
-        """Tokenize a sentence.
-
-        Args:
-            sentence: The sentence to tokenize.
-
-        Returns:
-            The tokenized sentence.
-        """
-
-        # Tokenize the sentence
+        """Tokenize a sentence."""
         tokens = sentence.split(' ')
-
-        # Convert the tokens to indices
         token_indices = []
         for token in tokens:
             if token == '' or token == ' ':
                 continue
             else:
                 token_indices.append(self.vocab[token])
-
         return token_indices
 
 
     def detokenize_sentence(self, token_indices) -> str:
-        """Detokenize a sentence.
-
-        Args:
-            token_indices: The token indices to detokenize.
-
-        Returns:
-            The detokenized sentence.
-        """
-
-        # Convert the indices to tokens
+        """Detokenize a sentence."""
         tokens = [self.id_to_token_map[token] for token in np.array(token_indices)]
-
-        # Detokenize the tokens
         sentence = " ".join(tokens)
-
         return sentence
 
 
     def sentence_generator(
-            self, 
+            self,
             num_of_samples: int,
             ) -> Iterator[str]:
         """
         1. Generate a sentence from the grammar
         2. Fill the sentence with values from the concept classes
         """
-
-        # An iterator that dynamically generates symbolic sentences from the underlying PCFG
         symbolic_sentences = self.grammar.generate(num_of_samples)
-
-        # Fill the sentences with values from the concept classes
         for s in symbolic_sentences:
             yield s
 
 
-
     def check_grammaticality(self, sentence: str) -> bool:
-        """Check if a sentence is in the grammar.
-
-        Args:
-            sentence: The sentence to check.
-
-        Returns:
-            Whether the sentence is in the grammar.
-        """
+        """Check if a sentence is in the grammar."""
 
         # Remove instruction decorator and pad tokens
         if 'Out:' in sentence:
